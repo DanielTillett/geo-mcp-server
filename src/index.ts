@@ -6,6 +6,7 @@
  * profiles, series, samples, and platforms via E-utilities.
  */
 
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -46,9 +47,31 @@ const api: AxiosInstance = axios.create({
   },
   params: {
     tool: 'nanoclaw',
-    email: 'geo-mcp@nanoclaw.dev',
+    email: process.env.NCBI_EMAIL,
     retmode: 'json',
   },
+});
+
+// E-utilities can report failures in an HTTP 200 response.
+api.interceptors.response.use(response => {
+  const body = response.data;
+  if (body?.error || body?.esearchresult?.error) {
+    throw new Error(String(body.error ?? body.esearchresult.error));
+  }
+  if (response.config.url === '/esearch.fcgi') {
+    const result = body?.esearchresult;
+    if (!Array.isArray(result?.idlist) || !/^\d+$/.test(String(result.count))) {
+      throw new Error('Invalid NCBI search response');
+    }
+  }
+  if (response.config.url === '/esummary.fcgi') {
+    const result = body?.result;
+    const ids = String(response.config.params.id).split(',');
+    if (!Array.isArray(result?.uids) || ids.some(id => !result[id] || result[id].error)) {
+      throw new Error('NCBI returned incomplete or invalid summaries');
+    }
+  }
+  return response;
 });
 
 // ---------------------------------------------------------------------------
@@ -125,8 +148,8 @@ async function searchProfiles(args: Record<string, unknown>) {
 }
 
 async function getSeriesInfo(args: Record<string, unknown>) {
-  const accession = args.accession as string | undefined;
-  if (!accession) return err('accession is required (e.g., GSE12345)');
+  const accession = (args.accession as string | undefined)?.trim().toUpperCase();
+  if (!accession || !/^GSE\d+$/.test(accession)) return err('Expected a GSE accession');
 
   // Search for the GDS entry by accession
   const searchRes = await api.get('/esearch.fcgi', {
@@ -167,8 +190,8 @@ async function getSeriesInfo(args: Record<string, unknown>) {
 }
 
 async function getSampleInfo(args: Record<string, unknown>) {
-  const accession = args.accession as string | undefined;
-  if (!accession) return err('accession is required (e.g., GSM12345)');
+  const accession = (args.accession as string | undefined)?.trim().toUpperCase();
+  if (!accession || !/^GSM\d+$/.test(accession)) return err('Expected a GSM accession');
 
   const searchRes = await api.get('/esearch.fcgi', {
     params: { db: 'gds', term: `${accession}[Accession]`, retmax: 10 },
@@ -204,8 +227,8 @@ async function getSampleInfo(args: Record<string, unknown>) {
 }
 
 async function getPlatformInfo(args: Record<string, unknown>) {
-  const accession = args.accession as string | undefined;
-  if (!accession) return err('accession is required (e.g., GPL570)');
+  const accession = (args.accession as string | undefined)?.trim().toUpperCase();
+  if (!accession || !/^GPL\d+$/.test(accession)) return err('Expected a GPL accession');
 
   const searchRes = await api.get('/esearch.fcgi', {
     params: { db: 'gds', term: `${accession}[Accession]`, retmax: 10 },
@@ -278,7 +301,7 @@ async function getDownloadLinks(args: Record<string, unknown>) {
     ? 'GSEnnn'
     : 'GSE' + numericPart.slice(0, numericPart.length - 3) + 'nnn';
 
-  const ftpBase = `ftp://ftp.ncbi.nlm.nih.gov/geo/series/${prefix}/${accession.toUpperCase()}`;
+  const ftpBase = `https://ftp.ncbi.nlm.nih.gov/geo/series/${prefix}/${accession.toUpperCase()}`;
 
   return txt({
     accession: accession.toUpperCase(),
@@ -289,7 +312,7 @@ async function getDownloadLinks(args: Record<string, unknown>) {
       miniml_format: `${ftpBase}/miniml/`,
       supplementary_files: `${ftpBase}/suppl/`,
     },
-    note: 'These are constructed FTP URLs based on NCBI GEO naming conventions. Files may include .txt.gz (matrix), .soft.gz (SOFT), .xml.tgz (MINiML), and various supplementary files.',
+    note: 'These are constructed HTTPS URLs based on NCBI GEO naming conventions. Files may include .txt.gz (matrix), .soft.gz (SOFT), .xml.tgz (MINiML), and various supplementary files.',
   });
 }
 
@@ -313,7 +336,7 @@ const server = new Server(
   { capabilities: { tools: {} } },
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
+const catalog = {
   tools: [
     {
       name: 'geo_data',
@@ -337,36 +360,41 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             ].join('\n'),
           },
           query: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description: 'Search query for search_datasets and search_profiles.',
           },
           gene: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description: 'Gene name for search_by_gene (e.g., BRCA1, TP53).',
           },
           organism: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description: 'Organism filter for search_by_gene (default: "Homo sapiens").',
           },
           accession: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description: 'GEO accession ID (GSE, GSM, or GPL) for get_series_info, get_sample_info, get_platform_info, get_download_links.',
           },
           ids: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', pattern: '\\S' },
+            minItems: 1, maxItems: 500,
             description: 'Array of GDS IDs for get_dataset_summary.',
           },
           limit: {
-            type: 'integer',
+            type: 'integer', minimum: 1, maximum: 500,
             description: 'Max results to return (default: 20).',
           },
         },
         required: ['method'],
+        additionalProperties: false,
       },
     },
   ],
-}));
+};
+
+const validate = new AjvJsonSchemaValidator().getValidator(catalog.tools[0].inputSchema);
+server.setRequestHandler(ListToolsRequestSchema, async () => catalog);
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (request.params.name !== 'geo_data') {
@@ -374,6 +402,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+  const check = validate(args);
+  if (!check.valid) return err(check.errorMessage);
   const method = args.method as string;
 
   try {
