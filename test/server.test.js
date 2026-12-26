@@ -32,3 +32,14 @@ test('validates accession types and builds canonical HTTPS paths', async () => {
   const result = await call('get_download_links', { accession: 'gse12345' });
   assert.equal(result.ftp_base, 'https://ftp.ncbi.nlm.nih.gov/geo/series/GSE12nnn/GSE12345');
 });
+
+test('distinguishes invalid fields, unmatched phrases and incomplete pages', async () => {
+  const search = (query, args) => call('search_datasets', { query, ...args });
+  for (const count of [0, 1]) {
+    await assert.rejects(search('field-' + count), /complete search term/);
+    const page = await search('phrase-' + count);
+    assert.equal(page.ids.length, count);
+    assert.deepEqual(page.unmatched_phrases, ['unmatched']);
+  }
+  await assert.rejects(search('short'), /Incomplete NCBI/);
+});

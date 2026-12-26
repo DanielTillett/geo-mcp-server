@@ -63,6 +63,18 @@ api.interceptors.response.use(response => {
     if (!Array.isArray(result?.idlist) || !/^\d+$/.test(String(result.count))) {
       throw new Error('Invalid NCBI search response');
     }
+    for (const [name, errors] of Object.entries(result.errorlist ?? {})) {
+      if (name === 'phrasesnotfound' && Array.isArray(errors)) {
+        if (errors.length) result.unmatched_phrases = errors;
+      } else if (!Array.isArray(errors) || errors.length) {
+        throw new Error('NCBI could not apply the complete search term');
+      }
+    }
+    const { retstart = 0, retmax = 20 } = response.config.params;
+    const expected = Math.max(0, Math.min(retmax, Number(result.count) - retstart));
+    if (result.idlist.length !== expected || new Set(result.idlist).size !== expected) {
+      throw new Error('Incomplete NCBI search page');
+    }
   }
   if (response.config.url === '/esummary.fcgi') {
     const result = body?.result;
@@ -92,6 +104,7 @@ async function searchDatasets(args: Record<string, unknown>) {
   return txt({
     count: parseInt(data?.count || '0', 10),
     ids: data?.idlist || [],
+    unmatched_phrases: data?.unmatched_phrases,
     query_translation: data?.querytranslation || query,
   });
 }
@@ -143,6 +156,7 @@ async function searchProfiles(args: Record<string, unknown>) {
   return txt({
     count: parseInt(data?.count || '0', 10),
     ids: data?.idlist || [],
+    unmatched_phrases: data?.unmatched_phrases,
     query_translation: data?.querytranslation || query,
   });
 }
@@ -186,7 +200,7 @@ async function getSeriesInfo(args: Record<string, unknown>) {
       };
     });
 
-  return txt({ accession, results: records });
+  return txt({ accession, results: records, unmatched_phrases: searchRes.data.esearchresult.unmatched_phrases });
 }
 
 async function getSampleInfo(args: Record<string, unknown>) {
@@ -223,7 +237,7 @@ async function getSampleInfo(args: Record<string, unknown>) {
       };
     });
 
-  return txt({ accession, results: records });
+  return txt({ accession, results: records, unmatched_phrases: searchRes.data.esearchresult.unmatched_phrases });
 }
 
 async function getPlatformInfo(args: Record<string, unknown>) {
@@ -260,7 +274,7 @@ async function getPlatformInfo(args: Record<string, unknown>) {
       };
     });
 
-  return txt({ accession, results: records });
+  return txt({ accession, results: records, unmatched_phrases: searchRes.data.esearchresult.unmatched_phrases });
 }
 
 async function searchByGene(args: Record<string, unknown>) {
@@ -282,6 +296,7 @@ async function searchByGene(args: Record<string, unknown>) {
     organism,
     count: parseInt(data?.count || '0', 10),
     ids: data?.idlist || [],
+    unmatched_phrases: data?.unmatched_phrases,
     query_translation: data?.querytranslation || term,
   });
 }
